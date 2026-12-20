@@ -1,0 +1,6 @@
+# demo language sample
+function greet(name) {
+    return "hello " + name
+}
+
+let greeting = greet("world")
