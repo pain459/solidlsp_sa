@@ -4,3 +4,5 @@ __pycache__/
 .pytest_cache/
 dist/
 *.egg-info/
+# generated demo repos (scripts/make_demo_repos.py)
+deployments/demo/repos/

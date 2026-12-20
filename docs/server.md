@@ -59,12 +59,58 @@ All variables are prefixed `SOLIDLSPLS_`:
 | `SOLIDLSPLS_HOST` | `127.0.0.1` | bind address (`0.0.0.0` in the image) |
 | `SOLIDLSPLS_PORT` | `8080` | bind port |
 | `SOLIDLSPLS_API_KEY` | unset | bearer token; unset = unauthenticated dev mode |
-| `SOLIDLSPLS_MAX_SESSIONS` | `16` | cap on live language servers (503 beyond) |
+| `SOLIDLSPLS_MAX_SESSIONS` | unset | explicit cap on live language servers (503 beyond); **unset = derived from available memory** (see below) |
+| `SOLIDLSPLS_SESSION_FOOTPRINT_MB` | `256` | estimated RAM per session; drives the memory-derived cap. Set from measurement (mSL measured: ~43 MiB RSS, ~34 MiB marginal cgroup cost -> use `40`) |
+| `SOLIDLSPLS_MEMORY_BUDGET_RATIO` | `0.8` | fraction of the memory limit usable for sessions |
+| `SOLIDLSPLS_MEMORY_OVERHEAD_MB` | `256` | reserved for the server process + safety margin |
 | `SOLIDLSPLS_SESSION_IDLE_TTL_S` | `900` | idle eviction threshold |
 | `SOLIDLSPLS_REAPER_INTERVAL_S` | `60` | reaper loop period (`0` disables) |
 | `SOLIDLSPLS_ALLOWED_WORKSPACES` | unset | comma-separated allowed workspace roots |
 | `SOLIDLSPLS_DATA_DIR` | temp-dir default | writable dir for solidlsp symbol caches (kept outside workspaces; mount a volume here to persist caches across restarts) |
+| `SOLIDLSPLS_WARM_WORKSPACES` | unset | comma-separated workspaces to pre-allocate at startup |
+| `SOLIDLSPLS_WARM_WORKSPACE_DIR` | unset | warm every immediate subdirectory of this dir at startup ("mount a folder of repos") |
+| `SOLIDLSPLS_WARM_LANGUAGE` | `msl` | language used for warm pre-allocation |
 | `SOLIDLSPLS_LOG_LEVEL` | `INFO` | log level |
+
+## Memory-adaptive capacity
+
+The session cap is a **memory budget computation**, not a magic number:
+
+```
+cap = max(1, (memory_limit × SOLIDLSPLS_MEMORY_BUDGET_RATIO − overhead) / session_footprint)
+```
+
+`memory_limit` is detected in order: cgroup v2 `memory.max` → cgroup v1
+`memory.limit_in_bytes` → host `MemTotal`. Inside a container with
+`mem_limit: 3g`, the worker sees exactly its 3 GiB and derives its cap from
+it — the same image runs at different densities on different-sized workers
+with no config changes. `SOLIDLSPLS_MAX_SESSIONS` always wins when set
+(explicit mode); `/status` reports `capacity.cap_mode` (`auto` / `explicit` /
+`fallback`) plus the live total RSS of all language-server child processes.
+
+The footprint default (256 MiB) is conservative for unknown/heavier servers.
+Set it from **measurement**, not guesswork. Measured on the bundled stack:
+each `msl_lsp_server` process holds ~43 MiB RSS, and the marginal cgroup cost
+is ~34 MiB (shared interpreter/library pages dedupe inside the container), so
+`SOLIDLSPLS_SESSION_FOOTPRINT_MB=40` gives an honest cap — a 3 GiB worker
+hosts 55 sessions. Note `child_rss_bytes` in `/status` sums per-process RSS
+(shared pages counted per process), so it reads above the container's real
+cgroup usage; treat it as an upper bound.
+
+## Warm pre-allocation
+
+"Launch a container with 50 repos → 50 LSP processes working":
+
+- **At startup**: set `SOLIDLSPLS_WARM_WORKSPACE_DIR=/workspaces` (warms every
+  subdirectory) or `SOLIDLSPLS_WARM_WORKSPACES=/repo/one,/repo/two`. Warming
+  runs in the background so the port opens immediately; `/status` exposes
+  `warm_total` / `warm_done` progress. Cap failures are logged explicitly,
+  never silent.
+- **At runtime**: `POST /warm {"items": [{"workspace": ..., "language": ...}, ...]}`
+  pre-allocates a batch; each item returns `ok` (with `session_id`) or an
+  explicit `error` (e.g. `session_limit_exceeded`). The batch never aborts
+  halfway. This is also the scale-out lever: issue `/warm` per repo through a
+  round-robin load balancer and sessions spread across replicas automatically.
 
 ## API
 
@@ -78,6 +124,7 @@ Auth: `Authorization: Bearer <key>` or `X-API-Key: <key>` (except `/health`,
 | GET | `/status` | version, uptime, pool config |
 | GET | `/metrics` | Prometheus metrics (no auth) |
 | POST | `/sessions` | create/reuse warm session `{workspace, language}` |
+| POST | `/warm` | batch pre-allocation `{items: [{workspace, language}, ...]}`; per-item results, cap-aware |
 | GET | `/sessions` | list active sessions |
 | GET | `/sessions/{id}` | session info |
 | DELETE | `/sessions/{id}` | stop a session |
@@ -115,21 +162,54 @@ serialized `parent` values are the string `"<cycle>"`. `body` serializes to
 `{"text": ...}`. Definitions/references are lists of LSP `Location` dicts
 (`uri`, `range`). Hover is LSP `Hover` or `null`.
 
-## Scaling
+## Scaling (Docker Compose fleet)
 
-- **Horizontal**: the service is stateless except for live language-server
-  sessions. Run N replicas behind a load balancer; each replica bounds its own
-  sessions. Sessions are per-replica (a session id only exists on the replica
-  that created it) — route sticky per client, or let callers create sessions on
-  any replica (cheap: runtime-free servers start in <1s).
-- **Session density**: budget RAM per live session, not per request. Light
-  servers (mSL: ~4 MiB measured) allow hundreds of sessions per replica; heavy
-  servers (JDT LS-class: GiB-scale) need per-language caps — run them in
-  dedicated replicas sized for their footprint.
-- **Revision-correct semantics**: point `workspace` at immutable snapshot
+The deployment shape: **one worker container per memory budget**, many warm LSP
+processes inside it, capacity derived from the container's own cgroup limit.
+
+### Demo: 50 repos -> 50 LSP processes
+
+```bash
+# 1. generate 50 demo repos (gitignored; copies of the msl test repo)
+python scripts/make_demo_repos.py --count 50
+
+# 2. bring up one 3 GiB worker; it warms every mounted repo at startup
+cd deployments
+SOLIDLSPLS_API_KEY=change-me docker compose up --build -d
+
+# 3. verify: capacity, warm progress, and the actual LSP processes
+curl -s http://127.0.0.1:8080/status -H 'authorization: Bearer change-me' | jq .capacity
+#   {"cap_mode": "auto", "max_sessions": 55, "memory_limit_bytes": 3221225472, ...}
+curl -s http://127.0.0.1:8080/status -H 'authorization: Bearer change-me' | jq '{warm_total, warm_done, sessions_active}'
+docker compose exec solidlsp-server sh -c 'ps aux | grep -c "[m]sl_lsp_server"'   # -> 50
+docker stats --no-stream                                                          # ~1.8 GiB of the 3 GiB limit
+```
+
+The worker reads its own `mem_limit` from the cgroup, computes
+`(3 GiB × 0.8 − 256 MiB) / 40 MiB = 55` sessions, and warms all 50 repos —
+50 `msl_lsp_server` processes doing the work, sized till the memory is full.
+
+### Scaling out
+
+- **More sessions than one worker fits**: raise the worker's `mem_limit`, or
+  lower `SOLIDLSPLS_SESSION_FOOTPRINT_MB` for light languages. The cap follows
+  automatically — no other config changes.
+- **More workers**: `docker compose up --scale solidlsp-server=N` (the compose
+  file publishes a port range so replicas don't collide). Replicas are
+  independent: each creates sessions on demand. To spread a repo set across
+  replicas, issue `POST /warm` per repo (or in small batches) through a
+  round-robin load balancer — DNS round-robin distributes the requests and the
+  sessions land on different workers. Sticky client routing (session ids only
+  exist on the replica that created them) or a dispatching gateway is the
+  next layer when needed.
+- **Session density**: budget RAM per live session, not per request — and
+  measure it. Light servers (mSL: ~43 MiB RSS, ~34 MiB marginal) allow dozens
+  per GiB; heavy servers (JDT LS-class: GiB-scale) need high footprint values
+  or dedicated workers — set `SOLIDLSPLS_SESSION_FOOTPRINT_MB` per deployment
+  so the cap math stays honest.
+- **Revision-correct semantics**: point workspaces at immutable snapshot
   directories (e.g. `snapshots/<repo>/<commit>`) and semantics are pinned to
   the revision; no cache invalidation needed.
-- **Cold starts**: see below.
 
 ## Language runtimes
 

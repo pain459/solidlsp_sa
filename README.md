@@ -59,18 +59,22 @@ Java, .NET runtime for C#).
 ## Web service (`solidlsp_server`)
 
 The same framework as a containerizable, scalable HTTP service: warm session
-pool per `(workspace, language)`, single-flight activation, bounded session
-count (explicit `503` at the cap), idle-TTL eviction, Prometheus metrics, and
+pool per `(workspace, language)`, single-flight activation, **memory-adaptive
+session capacity** (the cap is derived from the container's cgroup memory
+limit ÷ per-session footprint), warm pre-allocation ("mount a folder of 50
+repos → 50 LSP processes working"), idle-TTL eviction, Prometheus metrics, and
 bearer-token auth. Runtime-free out of the box (the bundled mSL server is pure
-Python, ~4 MiB RSS measured).
+Python; measured ~43 MiB RSS per session).
 
 ```bash
 pip install "solidlsp-sa[server]"
 python -m solidlsp_server            # or the solidlsp-server console script
-docker build -t solidlsp-server .    # see docs/server.md for deployment
+docker build -t solidlsp-server .    # single worker
+cd deployments && docker compose up --build   # worker fleet demo (docs/server.md)
 ```
 
-Full API reference, configuration (`SOLIDLSPLS_*`), and the scaling guide:
+Full API reference, configuration (`SOLIDLSPLS_*`), memory-adaptive capacity,
+warm pre-allocation, and the Docker Compose fleet guide:
 [docs/server.md](docs/server.md).
 
 ## Tests

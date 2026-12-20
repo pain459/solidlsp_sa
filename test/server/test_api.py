@@ -166,3 +166,54 @@ def test_metrics_endpoint_exposes_server_metrics():
         body = client.get("/metrics").text
         assert "solidlsp_server_http_requests_total" in body
         assert "solidlsp_server_sessions_active" in body
+        assert "solidlsp_server_sessions_memory_bytes" in body
+
+
+# ------------------------------------------------------------------ warm + capacity
+
+
+def test_warm_endpoint_batch_with_reuse_and_errors():
+    with _client(allowed_workspaces=(_WORKSPACE,)) as client:
+        r = client.post(
+            "/warm",
+            json={
+                "items": [
+                    {"workspace": _WORKSPACE, "language": "msl"},
+                    {"workspace": _WORKSPACE, "language": "msl"},  # reuses the warm session
+                    {"workspace": "/definitely/not/here", "language": "msl"},  # explicit error
+                ]
+            },
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["total"] == 3
+        assert body["activated"] == 2
+        assert body["results"][0]["session_id"] == body["results"][1]["session_id"]
+        assert body["results"][2]["error"] == "invalid_request"
+
+
+def test_warm_respects_cap(tmp_path):
+    with _client(max_sessions=1) as client:
+        r = client.post(
+            "/warm",
+            json={
+                "items": [
+                    {"workspace": _WORKSPACE, "language": "msl"},
+                    {"workspace": str(tmp_path), "language": "msl"},
+                ]
+            },
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["activated"] == 1
+        assert body["results"][1]["error"] == "session_limit_exceeded"
+
+
+def test_status_reports_capacity_and_warm_progress():
+    with _client(max_sessions=3) as client:
+        body = client.get("/status").json()
+        assert body["capacity"]["cap_mode"] == "explicit"
+        assert body["capacity"]["max_sessions"] == 3
+        assert body["capacity"]["session_footprint_bytes"] == 256 * 1024 * 1024
+        assert "child_rss_bytes" in body["capacity"]
+        assert body["warm_total"] == 0

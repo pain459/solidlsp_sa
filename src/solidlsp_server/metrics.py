@@ -33,6 +33,11 @@ SESSIONS_TOTAL = Counter(
     ["action"],
 )
 
+SESSION_MEMORY_BYTES = Gauge(
+    "solidlsp_server_sessions_memory_bytes",
+    "Total RSS of all language-server child processes (bytes).",
+)
+
 QUERY_DURATION = Histogram(
     "solidlsp_server_query_duration_seconds",
     "Latency of solidlsp operations per session.",

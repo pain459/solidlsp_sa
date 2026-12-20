@@ -149,3 +149,71 @@ def test_symbol_cache_lives_outside_workspace(tmp_path):
             await manager.shutdown()
 
     asyncio.run(run())
+
+
+# ------------------------------------------------------------ memory-adaptive cap
+
+
+def test_explicit_cap_mode():
+    manager = _manager(max_sessions=2)
+    info = manager.cap_info()
+    assert info["cap_mode"] == "explicit"
+    assert info["max_sessions"] == 2
+
+
+def test_memory_derived_cap_floors_for_huge_footprint():
+    """Without an explicit cap, capacity comes from detected memory; an enormous
+    footprint floors the cap to 1 deterministically (host-memory independent)."""
+    manager = _manager(max_sessions=None, session_footprint_mb=100_000.0)
+    info = manager.cap_info()
+    assert info["cap_mode"] in {"auto", "fallback"}
+    assert info["max_sessions"] == 1
+    if info["cap_mode"] == "auto":
+        assert info["memory_limit_bytes"] > 0
+        assert info["memory_limit_source"] in {"cgroup-v2", "cgroup-v1", "host"}
+
+
+# ------------------------------------------------------------------- warm targets
+
+
+def _make_repos(tmp_path, count: int) -> None:
+    for i in range(count):
+        (tmp_path / f"repo-{i:02d}").mkdir()
+
+
+def test_warm_targets_from_directory(tmp_path):
+    _make_repos(tmp_path, 3)
+    manager = _manager(
+        warm_workspace_dir=str(tmp_path),
+        warm_language="msl",
+        allowed_workspaces=(str(tmp_path),),
+    )
+    targets = manager.warm_targets()
+    assert len(targets) == 3
+    assert all(lang == "msl" for _, lang in targets)
+
+
+def test_warm_targets_respect_allowed_roots(tmp_path):
+    _make_repos(tmp_path, 3)
+    outside = tmp_path.parent / "elsewhere"  # not under the allowed root
+    manager = _manager(warm_workspace_dir=str(tmp_path), allowed_workspaces=(str(outside),))
+    assert manager.warm_targets() == []
+
+
+def test_warm_all_respects_cap(tmp_path):
+    _make_repos(tmp_path, 3)
+
+    async def run():
+        manager = _manager(max_sessions=2, warm_workspace_dir=str(tmp_path), warm_language="msl", data_dir=str(tmp_path / "data"))
+        try:
+            summary = await manager.warm_all()
+            assert summary["total"] == 3
+            assert summary["activated"] == 2
+            errors = [r for r in summary["results"] if r["status"] == "error"]
+            assert len(errors) == 1
+            assert errors[0]["error"] == "session_limit_exceeded"
+            assert manager.active_count() == 2
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(run())

@@ -1,0 +1,34 @@
+# solidlsp_server worker fleet (langserv-style: one worker container per
+# memory budget, many warm LSP sessions inside it).
+#
+# Headline demo: mount a folder of repos, warm every one at startup -
+# "50 repos -> 50 LSP processes", capacity derived from the container's
+# memory limit (SOLIDLSPLS_SESSION_FOOTPRINT_MB x available memory).
+#
+#   python scripts/make_demo_repos.py --count 50   # once, creates demo/repos
+#   docker compose up                              # one 3g worker, 50 warm sessions
+#   docker compose up --scale solidlsp-server=3    # see "Scaling out" in docs/server.md
+#
+services:
+  solidlsp-server:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: solidlsp-server:demo
+    # the memory limit IS the capacity input: the container reads its own
+    # cgroup limit and derives the session cap from it
+    mem_limit: 3g
+    environment:
+      SOLIDLSPLS_API_KEY: ${SOLIDLSPLS_API_KEY:-change-me}
+      SOLIDLSPLS_ALLOWED_WORKSPACES: /workspaces
+      # Measured on this stack: each msl_lsp_server process holds ~43 MiB RSS;
+      # the marginal cgroup cost (shared library pages deduped) is ~34 MiB.
+      # 40 MiB is a conservative footprint: 3g limit -> cap = (3072*0.8 - 256)/40 = 55 >= 50 repos
+      SOLIDLSPLS_SESSION_FOOTPRINT_MB: "40"
+      SOLIDLSPLS_WARM_WORKSPACE_DIR: /workspaces
+      SOLIDLSPLS_WARM_LANGUAGE: msl
+    volumes:
+      - ./demo/repos:/workspaces:ro
+    ports:
+      # range so `--scale` works (fixed host ports collide across replicas)
+      - "8080-8089:8080"

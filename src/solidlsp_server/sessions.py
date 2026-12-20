@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
-"""Warm session pool: bounded, single-flight activation, idle-TTL eviction.
+"""Warm session pool: bounded, single-flight activation, idle-TTL eviction,
+memory-adaptive capacity, and warm pre-allocation.
 
 solidlsp's ``SolidLanguageServer`` is a synchronous, blocking stdio client. Every
 operation therefore runs in a worker thread (bounded executor) while a per-session
@@ -10,20 +11,30 @@ principles:
 - sessions are keyed by ``(workspace, language)`` and reused across requests;
 - concurrent activations for the same key are single-flighted (one process spawn,
   all waiters share the result);
-- the number of live language servers is bounded by ``max_sessions`` - exceeding
-  the cap raises ``SessionLimitExceededError`` (explicit, never silent);
-- a reaper loop evicts sessions idle longer than ``session_idle_ttl_s``.
+- the number of live language servers is bounded - either explicitly
+  (``SOLIDLSPLS_MAX_SESSIONS``) or derived from the container's available memory
+  (cgroup limit / session footprint); exceeding the cap raises
+  ``SessionLimitExceededError`` (explicit, never silent);
+- a reaper loop evicts sessions idle longer than ``session_idle_ttl_s``;
+- ``warm_all`` pre-allocates sessions for a set of workspaces at startup (the
+  "launch a container with 50 repos -> 50 LSP processes" deployment shape).
 """
+
+# NOTE: lazy annotations - the SessionManager.list method shadows the builtin
+# inside the class body, which would break later annotations like list[tuple[...]]
+from __future__ import annotations
 
 import asyncio
 import hashlib
 import logging
+import os
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from solidlsp import SolidLanguageServer
@@ -31,10 +42,22 @@ from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.settings import SolidLSPSettings
 
 from .config import ServerConfig
-from .errors import InvalidRequestError, SessionLimitExceededError, SessionNotFoundError
-from .metrics import QUERY_DURATION, SESSIONS_ACTIVE, SESSIONS_TOTAL
+from .errors import InvalidRequestError, SessionLimitExceededError, SessionNotFoundError, SolidlspServerException
+from .memory import MemoryInfo, child_rss_bytes, compute_max_sessions, detect_memory_limit
+from .metrics import QUERY_DURATION, SESSIONS_ACTIVE, SESSION_MEMORY_BYTES, SESSIONS_TOTAL
 
 log = logging.getLogger(__name__)
+
+# conservative fallback when memory detection fails (should not happen on Linux)
+_FALLBACK_MAX_SESSIONS = 16
+
+
+def workspace_within_roots(resolved_workspace: str, allowed_workspaces: tuple[str, ...]) -> bool:
+    """True when ``resolved_workspace`` is one of the allowed roots or under one."""
+    if not allowed_workspaces:
+        return True
+    roots = [str(Path(root).resolve()) for root in allowed_workspaces]
+    return any(resolved_workspace == root or resolved_workspace.startswith(root + os.sep) for root in roots)
 
 
 @dataclass
@@ -69,10 +92,58 @@ class SessionManager:
         self._sessions: dict[str, Session] = {}
         self._by_key: dict[tuple[str, str], str] = {}
         self._activation_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._memory, self._cap_mode = self._resolve_capacity(config)
+        self._max_sessions = config.max_sessions if config.max_sessions is not None else self._compute_cap(config)
         self._executor = ThreadPoolExecutor(
-            max_workers=max(4, config.max_sessions), thread_name_prefix="solidlsp-op"
+            max_workers=max(4, self._max_sessions), thread_name_prefix="solidlsp-op"
         )
         self._started_at = time.time()
+        # warm pre-allocation state
+        self._warm_total = 0
+        self._warm_done = 0
+
+    # ------------------------------------------------------------------ capacity
+
+    def _resolve_capacity(self, config: ServerConfig) -> tuple[MemoryInfo | None, str]:
+        """Detect the governing memory limit; mode is 'explicit', 'auto' or 'fallback'."""
+        if config.max_sessions is not None:
+            return None, "explicit"
+        try:
+            return detect_memory_limit(), "auto"
+        except RuntimeError as e:
+            log.warning("memory detection failed (%s); falling back to %d sessions", e, _FALLBACK_MAX_SESSIONS)
+            return None, "fallback"
+
+    def _compute_cap(self, config: ServerConfig) -> int:
+        if self._memory is None:  # fallback mode
+            return _FALLBACK_MAX_SESSIONS
+        cap = compute_max_sessions(
+            self._memory, config.session_footprint_bytes, config.memory_budget_ratio, config.memory_overhead_bytes
+        )
+        log.info(
+            "memory-adaptive capacity: limit=%d MiB (%s), footprint=%.0f MiB, ratio=%.2f -> %d sessions",
+            self._memory.limit_bytes // (1024 * 1024),
+            self._memory.source,
+            config.session_footprint_mb,
+            config.memory_budget_ratio,
+            cap,
+        )
+        return cap
+
+    def cap_info(self) -> dict[str, Any]:
+        """Capacity block for /status (memory limit, footprint, effective cap, live RSS)."""
+        info: dict[str, Any] = {
+            "cap_mode": self._cap_mode,
+            "max_sessions": self._max_sessions,
+            "session_footprint_bytes": int(self._config.session_footprint_bytes),
+            "memory_budget_ratio": self._config.memory_budget_ratio,
+            "memory_overhead_bytes": int(self._config.memory_overhead_bytes),
+            "child_rss_bytes": child_rss_bytes(),
+        }
+        if self._memory is not None:
+            info["memory_limit_bytes"] = self._memory.limit_bytes
+            info["memory_limit_source"] = self._memory.source
+        return info
 
     # ------------------------------------------------------------------ activate
 
@@ -85,11 +156,11 @@ class SessionManager:
             self._touch(session)
             return session
 
-        if len(self._sessions) >= self._config.max_sessions:
+        if len(self._sessions) >= self._max_sessions:
             raise SessionLimitExceededError(
-                f"session limit reached ({self._config.max_sessions}); "
-                "stop an idle session or raise SOLIDLSPLS_MAX_SESSIONS",
-                {"active_sessions": len(self._sessions), "max_sessions": self._config.max_sessions},
+                f"session limit reached ({self._max_sessions}, {self._cap_mode} capacity); "
+                "stop an idle session, lower SOLIDLSPLS_SESSION_FOOTPRINT_MB, or raise SOLIDLSPLS_MAX_SESSIONS",
+                {"active_sessions": len(self._sessions), "max_sessions": self._max_sessions, "cap_mode": self._cap_mode},
             )
 
         lock = self._activation_locks.setdefault(key, asyncio.Lock())
@@ -194,6 +265,66 @@ class SessionManager:
             await self._close(session)
         self._executor.shutdown(wait=False, cancel_futures=True)
 
+    # --------------------------------------------------------------------- warm
+
+    def warm_targets(self) -> list[tuple[str, str]]:
+        """Resolved (workspace, language) pairs for startup warm pre-allocation."""
+        targets: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def add(workspace: str, language: str) -> None:
+            key = (workspace, language)
+            if key not in seen:
+                seen.add(key)
+                targets.append(key)
+
+        for workspace in self._config.warm_workspaces:
+            add(workspace, self._config.warm_language)
+
+        warm_dir = self._config.warm_workspace_dir
+        if warm_dir:
+            directory = Path(warm_dir)
+            if not directory.is_dir():
+                log.warning("SOLIDLSPLS_WARM_WORKSPACE_DIR is not a directory: %s", warm_dir)
+            else:
+                for sub in sorted(directory.iterdir()):
+                    if sub.is_dir():
+                        add(str(sub.resolve()), self._config.warm_language)
+
+        # honour the workspace allowlist (explicit warm entries from the operator
+        # are trusted, but directory-derived entries must respect the roots)
+        if self._config.allowed_workspaces:
+            allowed = [t for t in targets if workspace_within_roots(t[0], self._config.allowed_workspaces)]
+            skipped = len(targets) - len(allowed)
+            if skipped:
+                log.warning("warm: skipped %d target(s) outside allowed workspace roots", skipped)
+            targets = allowed
+        return targets
+
+    async def warm_all(self) -> dict[str, Any]:
+        """Pre-allocate sessions for all warm targets; per-item results, cap-aware."""
+        targets = self.warm_targets()
+        self._warm_total = len(targets)
+        self._warm_done = 0
+        results: list[dict[str, Any]] = []
+        activated = 0
+        for workspace, language in targets:
+            try:
+                session = await self.activate(workspace, language)
+                results.append({"workspace": workspace, "language": language, "status": "ok", "session_id": session.session_id})
+                activated += 1
+            except SolidlspServerException as e:
+                results.append(
+                    {"workspace": workspace, "language": language, "status": "error", "error": e.error_name, "message": e.message}
+                )
+                log.warning("warm failed for %s (%s): %s", workspace, language, e.message)
+            self._warm_done += 1
+        log.info("warm pre-allocation done: %d/%d activated (cap %d, %s)", activated, len(targets), self._max_sessions, self._cap_mode)
+        return {"total": len(targets), "activated": activated, "max_sessions": self._max_sessions, "results": results}
+
+    def warm_progress(self) -> dict[str, int]:
+        return {"warm_total": self._warm_total, "warm_done": self._warm_done}
+
     # -------------------------------------------------------------------- reaper
 
     async def reap_idle(self) -> int:
@@ -207,17 +338,24 @@ class SessionManager:
         return len(idle)
 
     async def reaper_loop(self) -> None:
+        """Idle eviction + memory-metric maintenance (runs every reaper interval)."""
         while True:
             await asyncio.sleep(self._config.reaper_interval_s)
             try:
                 await self.reap_idle()
+                SESSION_MEMORY_BYTES.set(child_rss_bytes())
             except Exception:  # pragma: no cover - reaper must never die silently
-                log.exception("Idle-session reaper iteration failed")
+                log.exception("Reaper/maintenance iteration failed")
 
     # -------------------------------------------------------------------- status
 
     def active_count(self) -> int:
         return len(self._sessions)
+
+    @property
+    def max_sessions(self) -> int:
+        """Effective session cap (explicit or memory-derived)."""
+        return self._max_sessions
 
     @property
     def started_at(self) -> float:

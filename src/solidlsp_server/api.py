@@ -24,9 +24,9 @@ from .errors import (
     WorkspaceNotAllowedError,
 )
 from .metrics import HTTP_REQUESTS, QUERY_DURATION
-from .models import CreateSessionRequest, FileQuery, PositionQuery, SessionInfo
+from .models import CreateSessionRequest, FileQuery, PositionQuery, SessionInfo, WarmRequest
 from .serialize import to_jsonable
-from .sessions import SessionManager
+from .sessions import SessionManager, workspace_within_roots
 from .version import __version__
 
 log = logging.getLogger(__name__)
@@ -49,17 +49,26 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         reaper_task = None
+        warm_task = None
         if config.reaper_interval_s > 0:
             reaper_task = asyncio.create_task(manager.reaper_loop())
+        if manager.warm_targets():
+            # warm pre-allocation runs in the background so the port opens
+            # immediately; /status reports progress
+            warm_task = asyncio.create_task(manager.warm_all())
+            warm_task.add_done_callback(
+                lambda t: log.exception("Warm pre-allocation failed", exc_info=t.exception()) if not t.cancelled() and t.exception() else None
+            )
         try:
             yield
         finally:
-            if reaper_task is not None:
-                reaper_task.cancel()
-                try:
-                    await reaper_task
-                except asyncio.CancelledError:
-                    pass
+            for task in (warm_task, reaper_task):
+                if task is not None:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
             await manager.shutdown()
 
     app = FastAPI(
@@ -123,13 +132,11 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
         if not path.is_dir():
             raise InvalidRequestError(f"workspace is not an existing directory: {workspace}", {"workspace": workspace})
         resolved = str(path.resolve())
-        if config.allowed_workspaces:
-            roots = [str(Path(root).resolve()) for root in config.allowed_workspaces]
-            if not any(resolved == root or resolved.startswith(root + os.sep) for root in roots):
-                raise WorkspaceNotAllowedError(
-                    f"workspace '{workspace}' is outside the allowed roots",
-                    {"workspace": workspace, "allowed_workspaces": list(config.allowed_workspaces)},
-                )
+        if not workspace_within_roots(resolved, config.allowed_workspaces):
+            raise WorkspaceNotAllowedError(
+                f"workspace '{workspace}' is outside the allowed roots",
+                {"workspace": workspace, "allowed_workspaces": list(config.allowed_workspaces)},
+            )
         return resolved
 
     # -------------------------------------------------------------- routes
@@ -140,7 +147,11 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
 
     @app.get("/ready")
     async def ready(_=Depends(require_api_key)) -> dict:
-        return {"status": "ready", "sessions_active": manager.active_count(), "max_sessions": config.max_sessions}
+        return {
+            "status": "ready",
+            "sessions_active": manager.active_count(),
+            "max_sessions": manager.max_sessions,
+        }
 
     @app.get("/status")
     async def status(_=Depends(require_api_key)) -> dict:
@@ -148,7 +159,8 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
             "version": __version__,
             "uptime_s": round(time.time() - manager.started_at, 1),
             "sessions_active": manager.active_count(),
-            "max_sessions": config.max_sessions,
+            "capacity": manager.cap_info(),
+            **manager.warm_progress(),
             "session_idle_ttl_s": config.session_idle_ttl_s,
             "allowed_workspaces": list(config.allowed_workspaces),
             "auth_enabled": bool(config.api_key),
@@ -166,6 +178,23 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
         with QUERY_DURATION.labels(operation="session_create").time():
             session = await manager.activate(workspace, body.language)
         return session.info()
+
+    @app.post("/warm")
+    async def warm(body: WarmRequest, _=Depends(require_api_key)) -> dict:
+        """Batch warm pre-allocation: activate every item that fits under the cap;
+        per-item results (cap/limit failures are explicit, batch never aborts)."""
+        results = []
+        activated = 0
+        for item in body.items:
+            try:
+                workspace = validate_workspace(item.workspace)
+                with QUERY_DURATION.labels(operation="session_create").time():
+                    session = await manager.activate(workspace, item.language)
+                results.append({"workspace": item.workspace, "language": item.language, "status": "ok", "session_id": session.session_id})
+                activated += 1
+            except SolidlspServerException as e:
+                results.append({"workspace": item.workspace, "language": item.language, "status": "error", "error": e.error_name, "message": e.message})
+        return {"total": len(body.items), "activated": activated, "max_sessions": manager.max_sessions, "results": results}
 
     @app.get("/sessions")
     async def list_sessions(_=Depends(require_api_key)) -> list[dict]:
