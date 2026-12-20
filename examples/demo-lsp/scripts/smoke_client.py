@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Minimal LSP client for smoke-testing demo-lsp over stdio.
 
 Speaks the wire protocol directly (Content-Length framing + JSON-RPC),

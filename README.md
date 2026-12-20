@@ -1,5 +1,7 @@
 # solidlsp-sa
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 Standalone Language Server Protocol framework: a robust LSP client with
 per-language server wrappers, extracted ("dismantled") from the MIT-licensed
 portion of [oraios/serena](https://github.com/oraios/serena) at commit
@@ -68,5 +70,16 @@ environment that also provides serena.
 
 ## License
 
-MIT (the extracted solidlsp source is MIT in upstream; the `serena_compat`
-modules are original MIT reimplementations). See `LICENSE`.
+This repository's original work — the `serena_compat` modules, the test
+harness (`test/conftest.py`), the packaging, and `examples/demo-lsp` — is
+licensed under the [MITNC-1.0](https://github.com/the-shop/mitnc) ("MIT + NO
+CLAUDE") license: MIT-style terms for everyone except Anthropic, PBC. See
+`LICENSE`.
+
+The extracted upstream sources (`src/solidlsp`, `test/solidlsp`,
+`test/resources`) are **MIT** by their respective authors in
+[oraios/serena](https://github.com/oraios/serena); their per-file SPDX
+headers are preserved unmodified, and the upstream MIT grant continues to
+apply to those files. MITNC-1.0 governs the original work of this repository
+only; where the two apply to the same file, the file's upstream MIT license
+prevails for that file.

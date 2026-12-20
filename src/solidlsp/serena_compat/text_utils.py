@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 """Text-line helpers for presenting a matched line with its surrounding context.
 

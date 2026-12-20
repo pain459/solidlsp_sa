@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 """.NET runtime detection for the C#/VB.NET/F# language-server wrappers.
 

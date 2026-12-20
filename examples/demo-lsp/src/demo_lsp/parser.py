@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Parser for the demo language.
 
 This is the ONLY module that knows the language's grammar. The server

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 from lsprotocol import types as lsp
 
 from demo_lsp.parser import parse_symbols, symbol_name_at

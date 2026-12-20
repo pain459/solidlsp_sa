@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """demo-lsp: a minimal language server built from scratch.
 
 Modeled on serena's mSL server (src/solidlsp/language_servers/msl_lsp_server.py):

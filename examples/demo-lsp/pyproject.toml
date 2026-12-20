@@ -7,6 +7,7 @@ name = "demo-lsp"
 version = "0.1.0"
 description = "A minimal language server built from scratch with pygls + lsprotocol, modeled on serena's mSL server"
 readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
 requires-python = ">=3.11"
 dependencies = [
     "pygls==2.1.1",

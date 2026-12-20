@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 """Reimplemented stand-ins for the ``serena.util`` modules that solidlsp imports.
 

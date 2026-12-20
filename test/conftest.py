@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Standalone test collection configuration for the solidlsp-sa package.
 
 The upstream (oraios/serena) language-integration tests run behind a test harness
