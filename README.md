@@ -21,10 +21,15 @@ src/solidlsp/            the package (import name: solidlsp)
                          helpers upstream solidlsp imports (match_path,
                          MatchedConsecutiveLines, DotNETUtil) — keeps this
                          package free of any GPL code
+src/solidlsp_server/     containerizable web service (FastAPI) exposing the
+                         framework as a scalable HTTP API
 test/                    framework tests + standalone language tests (msl)
+                         + server API/pool tests (test/server/)
 test/resources/repos/    sample repositories used by the language tests
 examples/demo-lsp/       a from-scratch pygls demo server (independent of
                          this package; has its own pyproject)
+Dockerfile               container image for solidlsp_server
+docs/server.md           server API reference, configuration, scaling guide
 ```
 
 ## Install
@@ -50,6 +55,23 @@ with SolidLanguageServer.create(config, repository_root_path="/path/to/repo").st
 Each language server binary/runtime must be installed separately (the wrappers
 document the requirement per language, e.g. `node` for TypeScript, JDK for
 Java, .NET runtime for C#).
+
+## Web service (`solidlsp_server`)
+
+The same framework as a containerizable, scalable HTTP service: warm session
+pool per `(workspace, language)`, single-flight activation, bounded session
+count (explicit `503` at the cap), idle-TTL eviction, Prometheus metrics, and
+bearer-token auth. Runtime-free out of the box (the bundled mSL server is pure
+Python, ~4 MiB RSS measured).
+
+```bash
+pip install "solidlsp-sa[server]"
+python -m solidlsp_server            # or the solidlsp-server console script
+docker build -t solidlsp-server .    # see docs/server.md for deployment
+```
+
+Full API reference, configuration (`SOLIDLSPLS_*`), and the scaling guide:
+[docs/server.md](docs/server.md).
 
 ## Tests
 

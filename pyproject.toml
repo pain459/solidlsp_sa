@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "solidlsp-sa"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone Language Server Protocol framework: robust LSP client with per-language server wrappers (dismantled from oraios/serena)"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
@@ -25,13 +25,29 @@ dependencies = [
     "typing-extensions==4.16.0",
 ]
 
+[project.optional-dependencies]
+# Web service extras (solidlsp_server): install with `pip install solidlsp-sa[server]`
+server = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.30,<1.0",
+    "prometheus-client>=0.20,<1.0",
+]
+
+[project.scripts]
+solidlsp-server = "solidlsp_server.api:run_server"
+
 [dependency-groups]
 dev = [
     "pytest==8.4.1",
+    # server extras + TestClient transport, so the service suite runs in the dev env
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.30,<1.0",
+    "prometheus-client>=0.20,<1.0",
+    "httpx>=0.27",
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/solidlsp"]
+packages = ["src/solidlsp", "src/solidlsp_server"]
 
 [tool.pytest.ini_options]
 testpaths = ["test"]

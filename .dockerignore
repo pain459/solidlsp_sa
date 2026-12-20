@@ -1,0 +1,15 @@
+# keep the build context small; the wheel only packages src/solidlsp and
+# src/solidlsp_server anyway
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+dist/
+test/
+examples/
+docs/
+.dockerignore
+Dockerfile
+.agent-memory/
+.serena/
